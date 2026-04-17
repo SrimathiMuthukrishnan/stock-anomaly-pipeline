@@ -1,0 +1,131 @@
+version: '3.8'
+
+services:
+  # Zookeeper - required for Kafka
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.5.0
+    hostname: zookeeper
+    container_name: zookeeper
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    networks:
+      - stock-pipeline
+
+  # Kafka broker
+  kafka:
+    image: confluentinc/cp-kafka:7.5.0
+    hostname: kafka
+    container_name: kafka
+    depends_on:
+      - zookeeper
+    ports:
+      - "9092:9092"
+      - "29092:29092"
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: 'zookeeper:2181'
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:9092
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: 'true'
+    networks:
+      - stock-pipeline
+    healthcheck:
+      test: ["CMD", "kafka-broker-api-versions", "--bootstrap-server", "localhost:9092"]
+      interval: 10s
+      timeout: 10s
+      retries: 5
+
+  # PostgreSQL database
+  postgres:
+    image: postgres:15
+    container_name: postgres
+    environment:
+      POSTGRES_DB: stockdata
+      POSTGRES_USER: dataengineer
+      POSTGRES_PASSWORD: pipeline2024
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./postgres/init.sql:/docker-entrypoint-initdb.d/init.sql
+    networks:
+      - stock-pipeline
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U dataengineer -d stockdata"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Stock price producer
+  producer:
+    build:
+      context: ./producer
+      dockerfile: Dockerfile
+    container_name: stock-producer
+    depends_on:
+      kafka:
+        condition: service_healthy
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      KAFKA_TOPIC: stock-prices
+      STOCK_SYMBOLS: AAPL,GOOGL,MSFT,AMZN,TSLA
+      FETCH_INTERVAL: 5
+    networks:
+      - stock-pipeline
+    restart: unless-stopped
+
+  # Spark processor for anomaly detection
+  processor:
+    build:
+      context: ./processor
+      dockerfile: Dockerfile
+    container_name: spark-processor
+    depends_on:
+      kafka:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      KAFKA_TOPIC: stock-prices
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: stockdata
+      POSTGRES_USER: dataengineer
+      POSTGRES_PASSWORD: pipeline2024
+    networks:
+      - stock-pipeline
+    restart: unless-stopped
+
+  # Plotly Dash dashboard
+  dashboard:
+    build:
+      context: ./dashboard
+      dockerfile: Dockerfile
+    container_name: dashboard
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: stockdata
+      POSTGRES_USER: dataengineer
+      POSTGRES_PASSWORD: pipeline2024
+    ports:
+      - "8050:8050"
+    networks:
+      - stock-pipeline
+    restart: unless-stopped
+
+networks:
+  stock-pipeline:
+    driver: bridge
+
+volumes:
+  postgres-data:
